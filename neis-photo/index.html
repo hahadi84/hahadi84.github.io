@@ -97,45 +97,63 @@
         // 나이스 규격 헬퍼 및 캔버스 렌더러
         // ==========================================
         const NEIS_SPECS = {
-            standard: { label: "나이스 4세대 표준 (354 × 472 px, 3:4)", width: 354, height: 472 },
-            compact: { label: "나이스 구버전/소형 (300 × 400 px, 3:4)", width: 300, height: 400 },
-            highRes: { label: "고해상도 인쇄용 (600 × 800 px, 3:4)", width: 600, height: 800 }
+            standard: { label: "초등 사진 비율 (413 × 531 px, 7:9)", width: 413, height: 531 },
+            compact: { label: "소형 (280 × 360 px, 7:9)", width: 280, height: 360 },
+            highRes: { label: "고해상도 (630 × 810 px, 7:9)", width: 630, height: 810 }
         };
+        const JPEG_MAX_BYTES = 200000;
 
-        // 이진 탐색으로 100KB~190KB 최적 품질 JPEG 생성 함수
-        async function optimizeJpegQuality(canvas, targetMinKb = 120, targetMaxKb = 190) {
-            const minBytes = targetMinKb * 1024;
-            const maxBytes = targetMaxKb * 1024;
+        async function isExportableJpeg(blob) {
+            if (!blob || blob.type !== 'image/jpeg' || blob.size < 4 || blob.size > JPEG_MAX_BYTES) return false;
+            const start = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+            const end = new Uint8Array(await blob.slice(-2).arrayBuffer());
+            return start[0] === 255 && start[1] === 216 && end[0] === 255 && end[1] === 217;
+        }
 
-            // 최고 품질 시도
-            let blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.98));
-            if (!blob) return null;
-            if (blob.size <= maxBytes) {
-                return blob; // 원본이 190KB 이하이면 그대로 최상위 화질 유지
+        async function optimizeJpegQuality(canvas) {
+            for (const quality of [0.98, 0.9, 0.8, 0.7, 0.55, 0.4, 0.25, 0.12, 0.05]) {
+                const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
+                if (await isExportableJpeg(blob)) return blob;
             }
+            throw new Error("사진을 200 KB 이하 JPEG로 저장하지 못했습니다. 원본이나 크기 설정을 확인하세요.");
+        }
 
-            // 190KB를 초과하는 경우 이진 탐색 (최대 5회)
-            let low = 0.2;
-            let high = 0.95;
-            let bestBlob = blob;
+        function rosterNumber(value) {
+            return /^[0-9]{1,3}$/.test(value) && Number(value) > 0 ? String(Number(value)) : null;
+        }
 
-            for (let i = 0; i < 5; i++) {
-                const mid = (low + high) / 2;
-                const currentBlob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', mid));
-                if (!currentBlob) break;
+        function fileRosterNumber(filename) {
+            const base = filename.replace(/\.[^.]+$/, '').trim();
+            const match = base.match(/^(\d{1,3})(?:[ _-][^0-9]+)?$/) || base.match(/^[^0-9]+\((\d{1,3})\)$/);
+            return match ? rosterNumber(match[1]) : null;
+        }
 
-                if (currentBlob.size > maxBytes) {
-                    high = mid;
-                } else {
-                    bestBlob = currentBlob;
-                    if (currentBlob.size >= minBytes) {
-                        break; // 120KB ~ 190KB 완벽한 범위 진입
-                    }
-                    low = mid;
-                }
+        function buildRosterPreview(photos, raw) {
+            const rows = new Map(), errors = [], matches = [];
+            const lines = raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+            if (!photos.length) errors.push("먼저 사진을 추가하세요.");
+            lines.forEach((line, i) => {
+                const fields = line.split(/[\t,;]/.test(line) ? /[\t,;]/ : / +/).map(part => part.trim());
+                if (i === 0 && fields.length === 2 && fields.includes('번호') && (fields.includes('이름') || fields.includes('성명'))) return;
+                const first = rosterNumber((fields[0] || '').replace(/번$/, ''));
+                const second = rosterNumber((fields[1] || '').replace(/번$/, ''));
+                const name = first ? fields[1] : fields[0];
+                const number = first || second;
+                if (fields.length !== 2 || !number || (first && second) || !name || !/\p{L}/u.test(name) || /[\d/\\]/.test(name)) errors.push(`${i+1}번째 줄: 번호와 이름을 확인하세요.`);
+                else if (rows.has(number)) errors.push(`명렬표에 ${number}번이 중복됩니다.`);
+                else rows.set(number,name);
+            });
+            if (!rows.size && !errors.length) errors.push("번호와 이름이 있는 명렬표를 붙여넣으세요.");
+            const numbered = photos.map(photo => ({ photo, number: fileRosterNumber(photo.file.name) }));
+            const counts = new Map();
+            for (const {number} of numbered) if (number) counts.set(number, (counts.get(number) || 0) + 1);
+            for (const {photo,number} of numbered) {
+                if (!number) errors.push(`${photo.file.name}: 파일명에서 번호를 확인할 수 없습니다.`);
+                else if (counts.get(number) !== 1) errors.push(`${photo.file.name}: 사진 번호 ${number}번이 중복됩니다.`);
+                else if (!rows.has(number)) errors.push(`${photo.file.name}: 명렬표에 ${number}번이 없습니다.`);
+                else matches.push({photo,number,name:rows.get(number)});
             }
-
-            return bestBlob;
+            return { matches, errors, missing:[...rows].filter(([number]) => !counts.has(number)) };
         }
 
         // 이미지 객체 로드 헬퍼
@@ -218,6 +236,8 @@
 
             // 명렬표 입력 문자열
             const [bulkText, setBulkText] = useState("");
+            const [rosterReview, setRosterReview] = useState(null);
+            const activeRosterReview = rosterReview?.text === bulkText && rosterReview?.photos === images ? rosterReview : null;
 
             // 학교/학급 설정 & 파일명 서식 옵션
             const [config, setConfig] = useState({
@@ -319,65 +339,17 @@
                 }
             };
 
-            // 스마트 명렬표 파서 (엑셀 복사/붙여넣기, 쉼표, 띄어쓰기 등 완벽 처리)
+            const previewBulkData = () => {
+                setRosterReview({ ...buildRosterPreview(images, bulkText), photos: images, text: bulkText });
+            };
+
             const applyBulkData = () => {
-                if (!bulkText.trim()) return;
-
-                const lines = bulkText.split('\n').map(l => l.trim()).filter(l => l.length > 0);
-                const parsed = [];
-
-                lines.forEach((line, idx) => {
-                    // 탭이나 콤마, 공백 등으로 분리
-                    const parts = line.split(/[\t,;]+/).map(p => p.trim()).filter(Boolean);
-                    
-                    let number = "";
-                    let name = "";
-
-                    if (parts.length >= 2) {
-                        // 1열 번호, 2열 이름이거나 그 반대인 경우 탐지
-                        if (/^\d+$/.test(parts[0])) {
-                            number = parts[0];
-                            name = parts[1];
-                        } else if (/^\d+$/.test(parts[1])) {
-                            name = parts[0];
-                            number = parts[1];
-                        } else {
-                            name = parts[0];
-                            number = String(idx + 1);
-                        }
-                    } else {
-                        // 한 줄에 합쳐진 경우 (예: "1번 홍길동", "1 홍길동", "홍길동")
-                        const numMatch = line.match(/\d+/);
-                        const nameMatch = line.match(/[가-힣a-zA-Z]{2,15}/);
-                        number = numMatch ? numMatch[0] : String(idx + 1);
-                        name = nameMatch ? nameMatch[0] : line.replace(/\d+/g, '').trim();
-                    }
-
-                    if (name || number) {
-                        parsed.push({ number, name });
-                    }
-                });
-
-                if (parsed.length === 0) {
-                    alert("인식된 명렬표 데이터가 없습니다.");
-                    return;
-                }
-
-                setImages(prev => {
-                    const next = [...prev];
-                    parsed.forEach((item, i) => {
-                        if (next[i]) {
-                            next[i] = {
-                                ...next[i],
-                                name: item.name || next[i].name,
-                                number: item.number || next[i].number
-                            };
-                        }
-                    });
-                    return next;
-                });
-
-                alert(`${parsed.length}명의 명렬표 정보가 성공적으로 적용되었습니다.`);
+                const review = activeRosterReview;
+                if (!review || review.errors.length || !review.matches.length) return;
+                const updates = new Map(review.matches.map(({photo,name,number}) => [photo.id, {name,number}]));
+                setImages(prev => prev === review.photos ? prev.map(photo => ({...photo,...updates.get(photo.id)})) : prev);
+                alert(`사진 ${updates.size}장에 일치하는 명렬표 정보를 적용했습니다.`);
+                setRosterReview(null);
                 setShowBulkInput(false);
                 setBulkText("");
             };
@@ -396,6 +368,7 @@
 
                 const spec = NEIS_SPECS[config.specKey] || NEIS_SPECS.standard;
                 const updated = [...images];
+                let successes = 0;
 
                 for (let i = 0; i < updated.length; i++) {
                     const item = updated[i];
@@ -415,7 +388,10 @@
                             sizeKb: result.sizeKb,
                             isDone: true
                         };
+                        successes++;
                     } catch (err) {
+                        if (item.processedUrl) URL.revokeObjectURL(item.processedUrl);
+                        updated[i] = {...item, isDone:false, processedBlob:null, processedUrl:null, sizeKb:0};
                         console.error(`Index ${i} 처리 실패:`, err);
                     }
                     setBatchProgress(Math.round(((i + 1) / updated.length) * 100));
@@ -423,7 +399,8 @@
 
                 setImages(updated);
                 setIsBatchProcessing(false);
-                alert(`전체 ${updated.length}장의 사진이 성공적으로 일괄 편집되었습니다!\n상단의 [전체 다운로드 (ZIP)]을 눌러 저장하세요.`);
+                alert(successes === updated.length ? `사진 ${successes}장을 편집했습니다. ZIP 다운로드로 저장하세요.`
+                    : `편집 완료 ${successes}장, 실패 ${updated.length - successes}장. 실패한 사진을 다시 확인하세요.`);
             };
 
             // 개별 사진 처리 완료 핸들러
@@ -454,7 +431,7 @@
 
             // ZIP 일괄 다운로드
             const handleDownloadZip = async () => {
-                const completed = images.filter(img => img.isDone && img.processedBlob);
+                const completed = images.map((img,index) => ({img,index})).filter(({img}) => img.isDone && img.processedBlob);
                 if (completed.length === 0) {
                     alert("완료된 사진이 없습니다. 먼저 사진을 저장하거나 [전체 일괄 자르기]를 실행하세요.");
                     return;
@@ -463,19 +440,23 @@
                 setIsZipping(true);
                 setZipProgress(0);
 
-                const zip = new JSZip();
-                const folderName = config.grade && config.classNum 
-                    ? `${config.grade}학년_${config.classNum}반_나이스사진`
-                    : "나이스_학생사진_일괄등록용";
-                
-                const folder = zip.folder(folderName);
-
-                completed.forEach((img, i) => {
-                    const filename = formatFilename(img.name, img.number, i);
-                    folder.file(filename, img.processedBlob);
-                });
-
                 try {
+                    const entries = completed.map(({img,index}) => ({ filename:formatFilename(img.name,img.number,index), blob:img.processedBlob }));
+                    const keys = entries.map(({filename}) => filename.normalize('NFC').toLowerCase());
+                    if (new Set(keys).size !== keys.length) {
+                        alert("같은 파일명이 있어 ZIP을 만들지 않았습니다. 번호가 포함된 파일명 형식을 선택하세요.");
+                        return;
+                    }
+                    if (!(await Promise.all(entries.map(({blob}) => isExportableJpeg(blob)))).every(Boolean)) {
+                        alert("200 KB 이하 JPEG가 아닌 사진이 있어 ZIP을 만들지 않았습니다. 해당 사진을 다시 편집하세요.");
+                        return;
+                    }
+                    const zip = new JSZip();
+                    const folderName = config.grade && config.classNum
+                        ? `${config.grade}학년_${config.classNum}반_나이스사진`
+                        : "나이스_학생사진_일괄등록용";
+                    const folder = zip.folder(folderName);
+                    entries.forEach(({filename,blob}) => folder.file(filename,blob));
                     const content = await zip.generateAsync({ 
                         type: "blob", 
                         compression: "DEFLATE",
@@ -569,7 +550,7 @@
                                     </span>
                                 </div>
                                 <p className="text-xs text-indigo-200">
-                                    {NEIS_SPECS[config.specKey].width}×{NEIS_SPECS[config.specKey].height}px • 3:4 규격 • 120~190KB 최적압축 • 사진·이름은 브라우저에서 처리
+                                    {NEIS_SPECS[config.specKey].width}×{NEIS_SPECS[config.specKey].height}px • 7:9 비율 • JPEG 200 KB 이하 • 사진·이름은 브라우저에서 처리
                                 </p>
                             </div>
                         </div>
@@ -675,7 +656,7 @@
                                             <button onClick={() => setShowBulkInput(false)} className="text-slate-400 hover:text-slate-600 text-xs">✕</button>
                                         </div>
                                         <p className="text-[11px] text-slate-500 mb-2 leading-relaxed">
-                                            엑셀에서 <strong>[번호]</strong>와 <strong>[이름]</strong> 열을 복사해서 붙여넣으세요. 이름만 있어도 자동으로 번호가 매겨집니다.
+                                            번호와 이름 열을 붙여넣으세요. 목록 순서가 아니라 사진 파일명의 번호로 연결합니다(예: 01.jpg, 03_이름.jpg, 이름(3).jpg).
                                         </p>
                                         <textarea
                                             value={bulkText}
@@ -684,11 +665,27 @@
                                             className="w-full h-32 text-xs p-2.5 font-mono border border-slate-300 rounded-md focus:ring-2 focus:ring-indigo-500 focus:outline-none mb-2 resize-none"
                                         />
                                         <button
-                                            onClick={applyBulkData}
+                                            onClick={previewBulkData}
                                             className="w-full bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold py-2 rounded-md transition shadow"
                                         >
-                                            명렬표 순서대로 적용하기
+                                            사진·명렬표 연결 미리보기
                                         </button>
+                                        {activeRosterReview && (
+                                            <div className="mt-2 space-y-2 text-xs" aria-live="polite">
+                                                {activeRosterReview.errors.length > 0 && <ul className="max-h-28 overflow-auto text-red-700" role="alert">
+                                                    {activeRosterReview.errors.map((error,i)=><li key={i}>{error}</li>)}
+                                                </ul>}
+                                                {activeRosterReview.missing.length > 0 && <p className="text-amber-800 break-words">사진 없음: {activeRosterReview.missing.map(([number,name])=>`${number}번 ${name}`).join(', ')}. 이 학생들은 적용하지 않습니다.</p>}
+                                                {activeRosterReview.matches.length > 0 && <ul className="max-h-36 overflow-auto border rounded divide-y">
+                                                    {activeRosterReview.matches.map(({photo,number,name})=><li key={photo.id} className="p-1 flex items-center gap-2">
+                                                        <img src={photo.preview} alt="" className="w-8 h-10 object-cover shrink-0"/>
+                                                        <span className="break-all">{photo.file.name} → {number}번 {name}</span>
+                                                    </li>)}
+                                                </ul>}
+                                                <button onClick={applyBulkData} disabled={!!activeRosterReview.errors.length || !activeRosterReview.matches.length}
+                                                    className="w-full bg-indigo-600 text-white py-2 px-2 rounded disabled:opacity-50">확인한 사진 {activeRosterReview.matches.length}장에만 적용</button>
+                                            </div>
+                                        )}
                                     </div>
                                 )}
                             </div>
@@ -890,7 +887,7 @@
                                 <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex flex-col items-center justify-center text-white">
                                     <div className="w-16 h-16 border-4 border-indigo-400 border-t-transparent rounded-full animate-spin mb-4"></div>
                                     <h3 className="text-lg font-bold">전체 사진 일괄 자동 크롭 중...</h3>
-                                    <p className="text-xs text-slate-300 mt-1 mb-4">나이스 권장 3:4 규격 및 용량 최적화 적용 중 ({batchProgress}%)</p>
+                                    <p className="text-xs text-slate-300 mt-1 mb-4">7:9 비율 및 JPEG 용량 제한 적용 중 ({batchProgress}%)</p>
                                     <div className="w-64 bg-slate-700 h-2.5 rounded-full overflow-hidden">
                                         <div className="bg-indigo-500 h-full transition-all duration-200" style={{ width: `${batchProgress}%` }}></div>
                                     </div>
@@ -1047,7 +1044,7 @@
                                                 img.isDone ? 'bg-white border-slate-200' : 'bg-slate-50 border-amber-200'
                                             }`}
                                         >
-                                            <div className="w-full aspect-[3/4] bg-slate-200 rounded-lg overflow-hidden relative mb-1.5 border border-slate-300">
+                                            <div className="w-full aspect-[7/9] bg-slate-200 rounded-lg overflow-hidden relative mb-1.5 border border-slate-300">
                                                 <img
                                                     src={img.processedUrl || img.preview}
                                                     alt={img.name}
@@ -1089,7 +1086,7 @@
                                         <h4 className="font-bold text-slate-800 text-xs mb-1">🚀 1분 만에 끝내는 초고속 워크플로우</h4>
                                         <ol className="list-decimal list-inside space-y-1 text-slate-600">
                                             <li>사진들을 드래그하여 업로드합니다.</li>
-                                            <li><strong>[명렬표 붙여넣기]</strong>를 눌러 엑셀의 번호/이름을 붙여넣습니다.</li>
+                                            <li><strong>[명렬표 붙여넣기]</strong>에서 번호와 이름을 붙여넣고 사진과 학생 연결을 확인한 뒤 적용합니다.</li>
                                             <li>첫 번째 학생 사진의 얼굴 위치와 크기를 노란 가이드라인에 맞춥니다.</li>
                                             <li>하단의 <strong>[⚡ 현재 설정으로 전체 일괄 자르기]</strong>를 누르면 끝!</li>
                                             <li>우측 상단 <strong>[ZIP 전체 다운로드]</strong>를 받아 나이스에 업로드합니다.</li>
@@ -1128,7 +1125,7 @@
                     {/* 생기부 사진 등록 규정 모달 */}
                     {showRuleModal && (
                         <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-                            <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl animate-modal text-xs leading-relaxed text-slate-700 border border-slate-200">
+                            <div className="bg-white rounded-2xl max-w-lg max-h-[90vh] overflow-y-auto w-full p-6 shadow-2xl animate-modal text-xs leading-relaxed text-slate-700 border border-slate-200">
                                 <div className="flex justify-between items-center mb-3 pb-2 border-b">
                                     <h2 className="text-base font-bold text-slate-800 flex items-center gap-2">
                                         📋 학교생활기록부 사진 등록·교체 규정 안내
@@ -1169,13 +1166,10 @@
                                     </div>
 
                                     <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200">
-                                        <div className="font-bold text-slate-700 mb-1 text-[11px]">
-                                            📜 교육부 『학교생활기록부 기재요령』 인적·학적사항 원문
-                                        </div>
-                                        <blockquote className="border-l-2 border-slate-300 pl-2 text-[11px] text-slate-500 italic">
-                                            "학생 사진은 입학년도에 촬영한 천연색 상반신 사진(3cm × 4cm)을 입력하고, 졸업학년도에 촬영한 사진으로 교체하여 입력함.<br/>
-                                            (단, 학생의 용모 변화가 심하여 학교장이 필요하다고 인정하는 경우에 한하여 교체 가능)"
-                                        </blockquote>
+                                        <a className="font-bold text-indigo-700 underline" href="https://www.goe.go.kr/resource/goe/na/bbs_2675/2026/02/cfa17cad-9007-4d4e-8f52-f104d1f651ce.pdf" target="_blank" rel="noopener noreferrer">2026학년도 초등 학교생활기록부 기재요령 (106쪽)</a>
+                                        <p className="mt-1">입학년도에 촬영한 천연색 상반신 사진(3.5 × 4.5 cm)을 등록하고, 졸업학년도 사진으로 교체합니다.</p>
+                                        <p className="mt-1">나이스는 약 300 dpi의 JPEG를 200 KB까지 지원합니다. 413 × 531 px는 도우미의 7:9 프리셋이며, 나이스가 지정한 픽셀 값은 아닙니다.</p>
+                                        <p className="mt-1">나이스 기본 기능: 학적 → 기본학적관리 → 사진일괄입력 → 사진일괄변환.</p>
                                     </div>
                                 </div>
 
@@ -1241,17 +1235,18 @@
                 return () => { active = false; };
             }, [image.preview]);
 
-            // 크롭 박스 크기 측정 (3:4 종횡비 유지)
-            const [boxDim, setBoxDim] = useState({ w: 300, h: 400 });
+            // 크롭 박스 크기 측정 (선택한 비율 유지)
+            const [boxDim, setBoxDim] = useState({ w: 280, h: 360 });
             useEffect(() => {
                 const updateDimensions = () => {
                     if (!containerRef.current) return;
                     const contW = containerRef.current.clientWidth;
                     const contH = containerRef.current.clientHeight;
 
-                    // 여백 고려 80% 높이 기준 3:4 비율
-                    const targetH = contH * 0.78;
-                    const targetW = targetH * (3 / 4);
+                    // 여백 고려 가로·세로 여유 공간 내에서 비율 유지
+                    const ratio = spec.width / spec.height;
+                    const targetH = Math.min(contH * 0.78, contW * 0.9 / ratio);
+                    const targetW = targetH * ratio;
 
                     setBoxDim({ w: targetW, h: targetH });
                 };
@@ -1259,7 +1254,7 @@
                 updateDimensions();
                 window.addEventListener('resize', updateDimensions);
                 return () => window.removeEventListener('resize', updateDimensions);
-            }, []);
+            }, [spec.width,spec.height]);
 
             // 드래그 인터랙션 (마우스 / 터치)
             const handlePointerDown = (e) => {
@@ -1349,7 +1344,7 @@
                     onComplete(result.blob, result.url, result.sizeKb, cropSettings);
                 } catch (err) {
                     console.error("저장 실패:", err);
-                    alert("사진 처리 중 오류가 발생했습니다.");
+                    alert("사진을 200 KB 이하 JPEG로 저장하지 못했습니다. 원본이나 크기 설정을 확인하세요.");
                 } finally {
                     setIsSaving(false);
                 }
@@ -1359,7 +1354,7 @@
             useEffect(() => {
                 const onKeyDown = (e) => {
                     // input/textarea 포커스 중에는 무시
-                    if (['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+                    if (document.activeElement?.closest('input, textarea, button, select, a, [contenteditable]')) return;
 
                     if (e.code === 'Space' || e.code === 'Enter') {
                         e.preventDefault();
@@ -1511,7 +1506,7 @@
 
                             {/* 우측 상단 규격 안내 배지 */}
                             <div className="absolute -top-7 right-0 text-[10px] text-indigo-300 bg-slate-800/80 px-2 py-0.5 rounded border border-slate-700">
-                                나이스 규격 3:4
+                                초등 사진 비율 7:9
                             </div>
                         </div>
 
