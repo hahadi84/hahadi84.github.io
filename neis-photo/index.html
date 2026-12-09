@@ -218,7 +218,32 @@
         function App() {
             // 학생 사진 데이터 목록
             const [images, setImages] = useState([]);
-            const [selectedIndex, setSelectedIndex] = useState(null);
+            const imagesRef = useRef([]);
+            const nextPhotoId = useRef(0);
+            const [selectedId, setSelectedId] = useState(null);
+            const selectionRef = useRef({ id: null });
+            const selectedIndex = images.findIndex(photo => photo.id === selectedId);
+            const selectedPhoto = images[selectedIndex];
+
+            // Async crop callbacks must merge into the latest list, not their render's snapshot.
+            const updateImages = (update) => {
+                const current = imagesRef.current;
+                const next = update(current);
+                if (next !== current) {
+                    imagesRef.current = next;
+                    setImages(next);
+                }
+                return next;
+            };
+            const selectPhoto = (id) => {
+                selectionRef.current = { id };
+                setSelectedId(id);
+            };
+            const stepSelection = (step) => {
+                const current = imagesRef.current;
+                const index = current.findIndex(photo => photo.id === selectionRef.current.id);
+                if (index >= 0 && current[index + step]) selectPhoto(current[index + step].id);
+            };
             const [dragActive, setDragActive] = useState(false);
             
             // 일괄/압축 진행 상태
@@ -226,6 +251,10 @@
             const [zipProgress, setZipProgress] = useState(0);
             const [isBatchProcessing, setIsBatchProcessing] = useState(false);
             const [batchProgress, setBatchProgress] = useState(0);
+            const [savingPhotoId, setSavingPhotoId] = useState(null);
+            const cropBusy = isBatchProcessing || savingPhotoId !== null;
+            const cropInFlight = useRef(false);
+            const zipInFlight = useRef(false);
 
             // 모달 상태
             const [showBulkInput, setShowBulkInput] = useState(false);
@@ -293,7 +322,7 @@
                 // 파일명 자연 정렬 (1.jpg, 2.jpg ... 10.jpg 올바른 순서)
                 fileArray.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
 
-                const startIdx = images.length;
+                const startIdx = imagesRef.current.length;
                 const newImages = fileArray.map((file, i) => {
                     const assignedNum = startIdx + i + 1;
                     // 파일명에서 이름/번호 자동 추출 시도 (예: 1_홍길동.jpg 또는 홍길동(1).jpg)
@@ -302,7 +331,7 @@
                     const koreanMatch = cleanName.match(/[가-힣]{2,4}/);
 
                     return {
-                        id: Math.random().toString(36).substr(2, 9),
+                        id: ++nextPhotoId.current,
                         file: file,
                         preview: URL.createObjectURL(file),
                         name: koreanMatch ? koreanMatch[0] : "",
@@ -324,10 +353,8 @@
                     };
                 });
 
-                setImages(prev => [...prev, ...newImages]);
-                if (selectedIndex === null && newImages.length > 0) {
-                    setSelectedIndex(startIdx);
-                }
+                updateImages(prev => [...prev, ...newImages]);
+                if (selectionRef.current.id === null) selectPhoto(newImages[0].id);
             };
 
             const handleDrop = (e) => {
@@ -347,96 +374,115 @@
                 const review = activeRosterReview;
                 if (!review || review.errors.length || !review.matches.length) return;
                 const updates = new Map(review.matches.map(({photo,name,number}) => [photo.id, {name,number}]));
-                setImages(prev => prev === review.photos ? prev.map(photo => ({...photo,...updates.get(photo.id)})) : prev);
+                if (imagesRef.current !== review.photos) return;
+                updateImages(prev => prev.map(photo => ({...photo,...updates.get(photo.id)})));
                 alert(`사진 ${updates.size}장에 일치하는 명렬표 정보를 적용했습니다.`);
                 setRosterReview(null);
                 setShowBulkInput(false);
                 setBulkText("");
             };
 
-            // 전체 학생 1클릭 일괄 자르기 (One-Click Batch Crop All)
+            const isSaved = photo => Boolean(photo.isDone && photo.processedBlob);
+
+            // Hold one crop job at a time even when the editor is switched or remounted.
             const handleBatchProcessAll = async (baseCropSettings) => {
-                if (images.length === 0) return;
-                
+                const startingPhotos = imagesRef.current;
+                if (!startingPhotos.length || cropInFlight.current || zipInFlight.current) return;
                 const confirmed = confirm(
-                    `현재 보고 있는 사진의 위치와 크기 설정을 바탕으로,\n전체 ${images.length}장의 사진을 한 번에 자동 크롭하시겠습니까?\n\n(완료 즉시 일괄 다운로드가 가능해집니다.)`
+                    `현재 보고 있는 사진의 위치와 크기 설정으로, 목록의 ${startingPhotos.length}장을 일괄 자를까요?`
                 );
                 if (!confirmed) return;
 
+                cropInFlight.current = true;
                 setIsBatchProcessing(true);
                 setBatchProgress(0);
-
-                const spec = NEIS_SPECS[config.specKey] || NEIS_SPECS.standard;
-                const updated = [...images];
-                let successes = 0;
-
-                for (let i = 0; i < updated.length; i++) {
-                    const item = updated[i];
-                    try {
-                        const imgObj = await loadImage(item.preview);
-                        const cropSettings = baseCropSettings || item.cropSettings;
-                        const result = await renderCroppedImage({ imageObj: imgObj, cropSettings, spec });
-
-                        // 이전 URL 메모리 해제
-                        if (item.processedUrl) URL.revokeObjectURL(item.processedUrl);
-
-                        updated[i] = {
-                            ...item,
-                            cropSettings: { ...cropSettings },
-                            processedBlob: result.blob,
-                            processedUrl: result.url,
-                            sizeKb: result.sizeKb,
-                            isDone: true
-                        };
-                        successes++;
-                    } catch (err) {
-                        if (item.processedUrl) URL.revokeObjectURL(item.processedUrl);
-                        updated[i] = {...item, isDone:false, processedBlob:null, processedUrl:null, sizeKb:0};
-                        console.error(`Index ${i} 처리 실패:`, err);
+                const outcomes = new Map();
+                try {
+                    const spec = NEIS_SPECS[config.specKey] || NEIS_SPECS.standard;
+                    for (let i = 0; i < startingPhotos.length; i++) {
+                        const item = startingPhotos[i];
+                        if (imagesRef.current.some(photo => photo.id === item.id)) {
+                            try {
+                                const imgObj = await loadImage(item.preview);
+                                const cropSettings = { ...(baseCropSettings || item.cropSettings) };
+                                const result = await renderCroppedImage({ imageObj: imgObj, cropSettings, spec });
+                                outcomes.set(item.id, {
+                                    cropSettings, processedBlob: result.blob, processedUrl: result.url,
+                                    sizeKb: result.sizeKb, isDone: true
+                                });
+                            } catch (err) {
+                                outcomes.set(item.id, { isDone: false, processedBlob: null, processedUrl: null, sizeKb: 0 });
+                                console.error(`Index ${i} 처리 실패:`, err);
+                            }
+                        }
+                        setBatchProgress(Math.round(((i + 1) / startingPhotos.length) * 100));
                     }
-                    setBatchProgress(Math.round(((i + 1) / updated.length) * 100));
-                }
 
-                setImages(updated);
-                setIsBatchProcessing(false);
-                alert(successes === updated.length ? `사진 ${successes}장을 편집했습니다. ZIP 다운로드로 저장하세요.`
-                    : `편집 완료 ${successes}장, 실패 ${updated.length - successes}장. 실패한 사진을 다시 확인하세요.`);
+                    // Do not restore removed rows or overwrite newer order, names or numbers.
+                    const currentIds = new Set(imagesRef.current.map(photo => photo.id));
+                    for (const [id, result] of outcomes) {
+                        if (!currentIds.has(id) && result.processedUrl) URL.revokeObjectURL(result.processedUrl);
+                    }
+                    const previousUrls = [];
+                    const next = updateImages(current => current.map(photo => {
+                        const result = outcomes.get(photo.id);
+                        if (!result) return photo;
+                        if (photo.processedUrl) previousUrls.push(photo.processedUrl);
+                        return { ...photo, ...result };
+                    }));
+                    previousUrls.forEach(url => URL.revokeObjectURL(url));
+                    const failed = next.filter(photo => outcomes.has(photo.id) && !isSaved(photo)).length;
+                    const saved = next.filter(isSaved).length;
+                    alert(!next.length ? "목록에 남은 사진이 없습니다."
+                        : `현재 목록: 저장 ${saved}/${next.length}장.${failed ? ` 이번에 저장하지 못한 ${failed}장을 다시 확인하세요.` : ""}`);
+                } finally {
+                    cropInFlight.current = false;
+                    setIsBatchProcessing(false);
+                }
             };
 
-            // 개별 사진 처리 완료 핸들러
-            const handleSingleComplete = (index, processedBlob, processedUrl, sizeKb, cropSettings) => {
-                setImages(prev => {
-                    const next = [...prev];
-                    if (next[index].processedUrl) {
-                        URL.revokeObjectURL(next[index].processedUrl);
+            const handleSavePhoto = async (photoId, imageObj, cropSettings, spec) => {
+                if (cropInFlight.current || zipInFlight.current || !imagesRef.current.some(photo => photo.id === photoId)) return;
+                const initialSelection = selectionRef.current;
+                cropInFlight.current = true;
+                setSavingPhotoId(photoId);
+                try {
+                    const result = await renderCroppedImage({ imageObj, cropSettings, spec });
+                    const current = imagesRef.current;
+                    const index = current.findIndex(photo => photo.id === photoId);
+                    if (index < 0) {
+                        URL.revokeObjectURL(result.url);
+                        return;
                     }
-                    next[index] = {
-                        ...next[index],
-                        processedBlob,
-                        processedUrl,
-                        sizeKb,
-                        cropSettings,
-                        isDone: true
-                    };
-                    return next;
-                });
-
-                // 자동으로 다음 학생으로 부드럽게 이동
-                if (index < images.length - 1) {
-                    setSelectedIndex(index + 1);
-                } else {
-                    alert("마지막 학생까지 사진 저장이 완료되었습니다! 전체 ZIP 다운로드를 진행하세요.");
+                    const oldUrl = current[index].processedUrl;
+                    const next = updateImages(rows => rows.map(photo => photo.id !== photoId ? photo : ({
+                        ...photo, cropSettings: { ...cropSettings }, isDone: true,
+                        processedBlob: result.blob, processedUrl: result.url, sizeKb: result.sizeKb
+                    })));
+                    if (oldUrl) URL.revokeObjectURL(oldUrl);
+                    if (selectionRef.current === initialSelection && initialSelection.id === photoId && next[index + 1]) {
+                        selectPhoto(next[index + 1].id);
+                    }
+                } catch (err) {
+                    console.error("저장 실패:", err);
+                    alert("사진을 200 KB 이하 JPEG로 저장하지 못했습니다. 원본이나 크기 설정을 확인하세요.");
+                } finally {
+                    cropInFlight.current = false;
+                    setSavingPhotoId(null);
                 }
             };
 
             // ZIP 일괄 다운로드
             const handleDownloadZip = async () => {
-                const completed = images.map((img,index) => ({img,index})).filter(({img}) => img.isDone && img.processedBlob);
+                if (cropInFlight.current || zipInFlight.current) return;
+                const snapshot = imagesRef.current;
+                const completed = snapshot.map((img,index) => ({img,index})).filter(({img}) => isSaved(img));
                 if (completed.length === 0) {
                     alert("완료된 사진이 없습니다. 먼저 사진을 저장하거나 [전체 일괄 자르기]를 실행하세요.");
                     return;
                 }
 
+                zipInFlight.current = true;
                 setIsZipping(true);
                 setZipProgress(0);
 
@@ -465,6 +511,10 @@
                         setZipProgress(Math.round(metadata.percent));
                     });
 
+                    if (imagesRef.current !== snapshot) {
+                        alert("사진 목록이 바뀌어 ZIP을 만들지 않았습니다. 이름과 사진을 확인한 뒤 다시 받으세요.");
+                        return;
+                    }
                     const url = URL.createObjectURL(content);
                     const a = document.createElement('a');
                     a.href = url;
@@ -477,62 +527,50 @@
                     console.error("ZIP 생성 실패:", err);
                     alert("ZIP 파일 생성 중 오류가 발생했습니다.");
                 } finally {
+                    zipInFlight.current = false;
                     setIsZipping(false);
                     setZipProgress(0);
                 }
             };
 
-            // 목록 순서 변경 (위로 이동, 아래로 이동)
-            const moveItem = (index, direction, e) => {
+            // Resolve the row by immutable identity, not by its previously displayed number.
+            const moveItem = (photoId, direction, e) => {
                 e.stopPropagation();
-                const targetIndex = index + direction;
-                if (targetIndex < 0 || targetIndex >= images.length) return;
-
-                setImages(prev => {
-                    const copy = [...prev];
-                    const temp = copy[index];
-                    copy[index] = copy[targetIndex];
-                    copy[targetIndex] = temp;
-                    return copy;
+                updateImages(current => {
+                    const index = current.findIndex(photo => photo.id === photoId);
+                    const target = index + direction;
+                    if (index < 0 || target < 0 || target >= current.length) return current;
+                    const next = [...current];
+                    [next[index], next[target]] = [next[target], next[index]];
+                    return next;
                 });
-
-                if (selectedIndex === index) {
-                    setSelectedIndex(targetIndex);
-                } else if (selectedIndex === targetIndex) {
-                    setSelectedIndex(index);
-                }
             };
 
-            // 개별 삭제
-            const handleDelete = (index, e) => {
+            const handleDelete = (photoId, e) => {
                 e.stopPropagation();
-                if (!confirm(`${index + 1}번 항목을 목록에서 삭제하시겠습니까?`)) return;
-
-                setImages(prev => {
-                    const target = prev[index];
-                    if (target.preview) URL.revokeObjectURL(target.preview);
-                    if (target.processedUrl) URL.revokeObjectURL(target.processedUrl);
-                    return prev.filter((_, i) => i !== index);
-                });
-
-                if (selectedIndex === index) {
-                    setSelectedIndex(images.length > 1 ? Math.max(0, index - 1) : null);
-                } else if (selectedIndex > index) {
-                    setSelectedIndex(selectedIndex - 1);
+                const current = imagesRef.current;
+                const index = current.findIndex(photo => photo.id === photoId);
+                if (index < 0 || !confirm(`${index + 1}번 항목을 목록에서 삭제하시겠습니까?`)) return;
+                const target = current[index];
+                URL.revokeObjectURL(target.preview);
+                if (target.processedUrl) URL.revokeObjectURL(target.processedUrl);
+                if (selectionRef.current.id === photoId) {
+                    selectPhoto((current[index - 1] || current[index + 1])?.id ?? null);
                 }
+                updateImages(rows => rows.filter(photo => photo.id !== photoId));
             };
 
             // 번호 재정렬 (1번부터 순차 재부여)
             const renumberAll = () => {
                 if (images.length === 0) return;
                 if (!confirm("모든 사진의 번호를 현재 목록 순서대로 1번부터 다시 매기시겠습니까?")) return;
-                setImages(prev => prev.map((img, i) => ({
+                updateImages(prev => prev.map((img, i) => ({
                     ...img,
                     number: String(i + 1)
                 })));
             };
 
-            const completedCount = images.filter(img => img.isDone).length;
+            const completedCount = images.filter(isSaved).length;
 
             return (
                 <div className="flex flex-col h-screen bg-slate-100">
@@ -546,7 +584,7 @@
                                 <div className="flex items-center gap-2">
                                     <h1 className="text-lg font-bold tracking-tight">나이스(NEIS) 사진 업로드 도우미</h1>
                                     <span className="bg-indigo-500/60 text-[11px] font-semibold px-2 py-0.5 rounded-full border border-indigo-400/40">
-                                        Pro 2.0
+                                        Pro 2.0.1
                                     </span>
                                 </div>
                                 <p className="text-xs text-indigo-200">
@@ -599,11 +637,11 @@
                             {completedCount > 0 && (
                                 <button
                                     onClick={handleDownloadZip}
-                                    disabled={isZipping}
+                                    disabled={isZipping || cropBusy}
                                     className="flex items-center gap-2 bg-emerald-500 hover:bg-emerald-600 active:scale-95 text-white font-bold text-xs px-4 py-2 rounded-lg shadow transition disabled:opacity-50"
                                 >
                                     <IconDownload />
-                                    {isZipping ? `압축 중 (${zipProgress}%)` : `ZIP 전체 다운로드 (${completedCount})`}
+                                    {isZipping ? `압축 중 (${zipProgress}%)` : `${completedCount === images.length ? "전체 사진" : "저장한 사진"} ZIP 받기 (${completedCount}/${images.length})`}
                                 </button>
                             )}
                         </div>
@@ -734,7 +772,7 @@
                                     <div className="px-4 py-2 bg-slate-100/70 border-b border-slate-200 flex items-center justify-between text-xs text-slate-600">
                                         <span>
                                             학생 <strong>{images.length}명</strong> 중 
-                                            <span className="text-emerald-600 font-bold ml-1">{completedCount}명 완료</span>
+                                            <span className="text-emerald-600 font-bold ml-1" aria-live="polite">{completedCount}명 완료</span>
                                         </span>
                                         <div className="flex gap-2">
                                             <button
@@ -747,12 +785,12 @@
                                             <button
                                                 onClick={() => {
                                                     if (confirm("정말 모든 사진을 비우시겠습니까?")) {
-                                                        images.forEach(img => {
+                                                        imagesRef.current.forEach(img => {
                                                             URL.revokeObjectURL(img.preview);
                                                             if (img.processedUrl) URL.revokeObjectURL(img.processedUrl);
                                                         });
-                                                        setImages([]);
-                                                        setSelectedIndex(null);
+                                                        updateImages(() => []);
+                                                        selectPhoto(null);
                                                     }
                                                 }}
                                                 className="text-[11px] text-rose-500 hover:text-rose-700"
@@ -765,14 +803,14 @@
                                     {/* 학생 사진 목록 리스트 */}
                                     <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
                                         {images.map((img, idx) => {
-                                            const isSelected = selectedIndex === idx;
+                                            const isSelected = selectedId === img.id;
                                             const displayName = img.name || `학생 ${idx + 1}`;
                                             const displayFilename = formatFilename(img.name, img.number, idx);
 
                                             return (
                                                 <div
                                                     key={img.id}
-                                                    onClick={() => setSelectedIndex(idx)}
+                                                    onClick={() => selectPhoto(img.id)}
                                                     className={`group relative flex items-center p-2 rounded-xl border transition cursor-pointer ${
                                                         isSelected
                                                             ? 'bg-indigo-50/90 border-indigo-400 ring-2 ring-indigo-400/30'
@@ -824,7 +862,7 @@
                                                         <div className="flex items-center">
                                                             <button
                                                                 disabled={idx === 0}
-                                                                onClick={(e) => moveItem(idx, -1, e)}
+                                                                onClick={(e) => moveItem(img.id, -1, e)}
                                                                 className="p-1 text-slate-400 hover:text-indigo-600 disabled:opacity-20 hover:bg-slate-200/60 rounded"
                                                                 title="위로 이동"
                                                             >
@@ -832,7 +870,7 @@
                                                             </button>
                                                             <button
                                                                 disabled={idx === images.length - 1}
-                                                                onClick={(e) => moveItem(idx, 1, e)}
+                                                                onClick={(e) => moveItem(img.id, 1, e)}
                                                                 className="p-1 text-slate-400 hover:text-indigo-600 disabled:opacity-20 hover:bg-slate-200/60 rounded"
                                                                 title="아래로 이동"
                                                             >
@@ -840,7 +878,7 @@
                                                             </button>
                                                         </div>
                                                         <button
-                                                            onClick={(e) => handleDelete(idx, e)}
+                                                            onClick={(e) => handleDelete(img.id, e)}
                                                             className="p-1 text-slate-400 hover:text-rose-500 hover:bg-rose-50 rounded text-center flex justify-center"
                                                             title="삭제"
                                                         >
@@ -857,27 +895,23 @@
 
                         {/* 우측 메인 작업 영역: 이미지 에디터 */}
                         <div className="flex-1 bg-slate-900 flex flex-col relative overflow-hidden">
-                            {selectedIndex !== null && images[selectedIndex] ? (
+                            {selectedPhoto ? (
                                 <ImageEditor
-                                    key={images[selectedIndex].id}
-                                    image={images[selectedIndex]}
+                                    key={selectedPhoto.id}
+                                    image={selectedPhoto}
                                     index={selectedIndex}
                                     totalCount={images.length}
                                     spec={NEIS_SPECS[config.specKey]}
-                                    computedFilename={formatFilename(images[selectedIndex].name, images[selectedIndex].number, selectedIndex)}
-                                    onUpdateStudent={(field, val) => {
-                                        setImages(prev => {
-                                            const next = [...prev];
-                                            next[selectedIndex] = { ...next[selectedIndex], [field]: val };
-                                            return next;
-                                        });
-                                    }}
-                                    onComplete={(blob, url, sizeKb, settings) => {
-                                        handleSingleComplete(selectedIndex, blob, url, sizeKb, settings);
-                                    }}
+                                    computedFilename={formatFilename(selectedPhoto.name, selectedPhoto.number, selectedIndex)}
+                                    onUpdateStudent={(field, val) => updateImages(prev => prev.map(photo =>
+                                        photo.id === selectedPhoto.id ? { ...photo, [field]: val } : photo
+                                    ))}
+                                    isSaving={savingPhotoId === selectedPhoto.id}
+                                    busy={cropBusy || isZipping}
+                                    onSave={handleSavePhoto}
                                     onBatchProcessAll={handleBatchProcessAll}
-                                    onSelectPrev={() => setSelectedIndex(prev => Math.max(0, prev - 1))}
-                                    onSelectNext={() => setSelectedIndex(prev => Math.min(images.length - 1, prev + 1))}
+                                    onSelectPrev={() => stepSelection(-1)}
+                                    onSelectNext={() => stepSelection(1)}
                                 />
                             ) : (
                                 <div className="flex-1 flex flex-col items-center justify-center text-slate-400 p-8 text-center select-none">
@@ -1046,7 +1080,7 @@
                                         <div
                                             key={img.id}
                                             onClick={() => {
-                                                setSelectedIndex(idx);
+                                                selectPhoto(img.id);
                                                 setShowOverviewModal(false);
                                             }}
                                             className={`p-2 rounded-xl border flex flex-col items-center cursor-pointer transition hover:scale-102 hover:shadow-md ${
@@ -1098,7 +1132,7 @@
                                             <li><strong>[명렬표 붙여넣기]</strong>에서 번호와 이름을 붙여넣고 사진과 학생 연결을 확인한 뒤 적용합니다.</li>
                                             <li>첫 번째 학생 사진의 얼굴 위치와 크기를 노란 가이드라인에 맞춥니다.</li>
                                             <li>하단의 <strong>[⚡ 현재 설정으로 전체 일괄 자르기]</strong>를 누르면 끝!</li>
-                                            <li>우측 상단 <strong>[ZIP 전체 다운로드]</strong>를 받아 나이스에 업로드합니다.</li>
+                                            <li>우측 상단 <strong>[전체 사진 ZIP 받기]</strong>에서 파일을 받고, 사진과 파일명이 맞는지 확인한 뒤 나이스에 올립니다. 일부만 저장했다면 [저장한 사진 ZIP 받기]에 그 사진만 들어갑니다.</li>
                                         </ol>
                                     </div>
 
@@ -1207,7 +1241,9 @@
             spec,
             computedFilename,
             onUpdateStudent,
-            onComplete,
+            isSaving,
+            busy,
+            onSave,
             onBatchProcessAll,
             onSelectPrev,
             onSelectNext
@@ -1228,7 +1264,6 @@
 
             // 가이드라인 오버레이 표시 여부
             const [showGuideLines, setShowGuideLines] = useState(true);
-            const [isSaving, setIsSaving] = useState(false);
 
             // 드래그 상태
             const [isDragging, setIsDragging] = useState(false);
@@ -1240,6 +1275,8 @@
                 let active = true;
                 loadImage(image.preview).then(img => {
                     if (active) setImgElement(img);
+                }).catch(() => {
+                    if (active) setImgElement(null);
                 });
                 return () => { active = false; };
             }, [image.preview]);
@@ -1340,23 +1377,9 @@
                 });
             };
 
-            // 저장 실행
-            const handleExecuteSave = async () => {
-                if (!imgElement) return;
-                setIsSaving(true);
-                try {
-                    const result = await renderCroppedImage({
-                        imageObj: imgElement,
-                        cropSettings,
-                        spec
-                    });
-                    onComplete(result.blob, result.url, result.sizeKb, cropSettings);
-                } catch (err) {
-                    console.error("저장 실패:", err);
-                    alert("사진을 200 KB 이하 JPEG로 저장하지 못했습니다. 원본이나 크기 설정을 확인하세요.");
-                } finally {
-                    setIsSaving(false);
-                }
+            // Capture the source photo identity together with its rendered image.
+            const handleExecuteSave = () => {
+                if (imgElement && !busy) void onSave(image.id, imgElement, cropSettings, spec);
             };
 
             // 키보드 단축키 핸들러
@@ -1382,7 +1405,7 @@
 
                 window.addEventListener('keydown', onKeyDown);
                 return () => window.removeEventListener('keydown', onKeyDown);
-            }, [imgElement, cropSettings, spec]);
+            }, [imgElement, cropSettings, spec, image.id, busy, onSave, onSelectPrev, onSelectNext]);
 
             // 화면상에 표시될 이미지의 크기 및 위치 계산
             const previewStyle = useMemo(() => {
@@ -1594,7 +1617,8 @@
                         <div className="flex items-center gap-2">
                             <button
                                 onClick={() => onBatchProcessAll(cropSettings)}
-                                className="flex items-center gap-1.5 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white text-xs font-bold px-3.5 py-2 rounded-xl shadow-lg transition active:scale-95"
+                                disabled={busy || !imgElement}
+                                className="flex items-center gap-1.5 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white text-xs font-bold px-3.5 py-2 rounded-xl shadow-lg transition active:scale-95 disabled:opacity-50"
                                 title="첫 번째 학생 위치 그대로 나머지 모든 사진을 1초 만에 자동 자르고 완료 처리합니다"
                             >
                                 <IconSparkles />
@@ -1620,7 +1644,7 @@
 
                             <button
                                 onClick={handleExecuteSave}
-                                disabled={isSaving}
+                                disabled={busy || !imgElement}
                                 className="flex items-center gap-2 bg-indigo-600 hover:bg-indigo-500 active:scale-95 text-white text-xs font-bold px-5 py-2 rounded-xl shadow-lg transition disabled:opacity-50"
                             >
                                 <IconCheck />
